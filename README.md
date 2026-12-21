@@ -191,8 +191,8 @@ cargo run --release --features app --bin app
 cargo run --release -- output/stills a.jpg b.jpg c.jpg
 ```
 
-The editor also accepts folders (a folder loads like **Open folder…**) and
-image and video paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
+The editor also accepts `--folder DIR` (alias `--dir`, same as the CLI), a bare
+folder path, and image and video paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
 If a folder named `assets/` exists next to where you run it, the editor loads
 up to four images from it at start.
 

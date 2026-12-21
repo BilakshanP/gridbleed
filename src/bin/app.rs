@@ -664,13 +664,33 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
-    // Arguments are files or folders (a folder loads like "Open folder…").
+    // Arguments: files, folders, or `--folder DIR` / `--dir DIR` (same as the CLI).
+    // A folder loads like "Open folder…".
     let mut paths: Vec<PathBuf> = Vec::new();
-    for a in std::env::args().skip(1).map(PathBuf::from) {
-        if a.is_dir() {
-            paths.extend(list_media(&a).unwrap_or_default());
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let dir = match a.as_str() {
+            "--folder" | "--dir" => Some(args.next().unwrap_or_else(|| {
+                eprintln!("{a} needs a folder");
+                std::process::exit(2);
+            })),
+            _ => a.strip_prefix("--folder=").or_else(|| a.strip_prefix("--dir=")).map(str::to_string),
+        };
+        if let Some(dir) = dir {
+            match list_media(std::path::Path::new(&dir)) {
+                Ok(files) => paths.extend(files),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
+        } else if a.starts_with("--") {
+            eprintln!("unknown option {a}. Usage: app [--folder DIR] [file ...]");
+            std::process::exit(2);
+        } else if std::path::Path::new(&a).is_dir() {
+            paths.extend(list_media(std::path::Path::new(&a)).unwrap_or_default());
         } else {
-            paths.push(a);
+            paths.push(PathBuf::from(a));
         }
     }
     if paths.is_empty() {
