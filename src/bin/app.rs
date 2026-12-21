@@ -11,6 +11,9 @@ use grid_transition::*;
 use image::RgbImage;
 use std::cmp::Ordering;
 use std::path::PathBuf;
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Compare file names so that "2.jpg" sorts before "10.jpg".
 fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -46,17 +49,68 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn is_image(p: &std::path::Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| IMAGE_EXTS.contains(&e.to_lowercase().as_str()))
-        .unwrap_or(false)
+fn is_media(p: &std::path::Path) -> bool {
+    is_media_path(&p.to_string_lossy())
+}
+
+fn media_exts() -> Vec<&'static str> {
+    IMAGE_EXTS.iter().chain(VIDEO_EXTS.iter()).copied().collect()
+}
+
+/// A slide: a still image, or a video decoded on a background thread.
+enum Media {
+    Still(RgbImage),
+    Video { rx: Receiver<RgbImage>, current: RgbImage },
+}
+
+impl Media {
+    fn open(path: &str) -> Result<Media, String> {
+        if !is_video_path(path) {
+            return load_image(path).map(Media::Still);
+        }
+        let mut src = Source::open(path)?;
+        let (tx, rx) = sync_channel::<RgbImage>(2);
+        std::thread::spawn(move || {
+            // Blocks when the app is not consuming, so decoding never runs ahead.
+            while let Ok(f) = src.next_frame() {
+                if tx.send(f.clone()).is_err() {
+                    break;
+                }
+            }
+        });
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| format!("could not decode {path}"))?;
+        Ok(Media::Video { rx, current: first })
+    }
+
+    fn frame(&self) -> &RgbImage {
+        match self {
+            Media::Still(i) => i,
+            Media::Video { current, .. } => current,
+        }
+    }
+
+    /// Take the next decoded frame, if there is one (video only).
+    fn advance(&mut self) {
+        if let Media::Video { rx, current } = self {
+            if let Ok(f) = rx.try_recv() {
+                *current = f;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExportState {
+    progress: f32,
+    done: Option<Result<String, String>>,
 }
 
 struct App {
     s: Settings,
     paths: Vec<PathBuf>,
-    slides: Vec<RgbImage>,
+    slides: Vec<Media>,
     outs: Vec<RgbImage>,
     texs: Vec<Option<egui::TextureHandle>>,
     /// What each output texture was last rendered from (skips redundant renders).
@@ -66,7 +120,13 @@ struct App {
     target: usize,
     t: f32,
     animate: bool,
+    last_tq: f32,
     message: String,
+    export_secs: f32,
+    export_video: bool,
+    exporting: bool,
+    export_state: Arc<Mutex<ExportState>>,
+    export_msg: Option<Result<String, String>>,
 }
 
 impl App {
@@ -83,7 +143,13 @@ impl App {
             target: 0,
             t: 0.0,
             animate: true,
+            last_tq: -1.0,
             message: String::new(),
+            export_secs: 5.0,
+            export_video: false,
+            exporting: false,
+            export_state: Arc::new(Mutex::new(ExportState::default())),
+            export_msg: None,
         };
         app.add_paths(paths);
         app
@@ -91,11 +157,11 @@ impl App {
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
-            if !is_image(&p) {
-                self.message = format!("skipped {} (images only for now)", p.display());
+            if !is_media(&p) {
+                self.message = format!("skipped {} (not an image or video)", p.display());
                 continue;
             }
-            match load_image(&p.to_string_lossy()) {
+            match Media::open(&p.to_string_lossy()) {
                 Ok(img) => {
                     self.paths.push(p);
                     self.slides.push(img);
@@ -130,7 +196,7 @@ impl App {
 
     fn open_folder(&mut self, dir: PathBuf) {
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_image(p)).collect();
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_media(p)).collect();
         files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         self.paths.clear();
         self.slides.clear();
@@ -143,9 +209,9 @@ impl App {
             return;
         }
         let n = self.slides.len();
-        let prev = (i > 0).then(|| &self.slides[i - 1]);
-        let next = (i + 1 < n).then(|| &self.slides[i + 1]);
-        render(&self.s, i, &self.slides[i], prev, next, tq, &mut self.outs[i]);
+        let prev = (i > 0).then(|| self.slides[i - 1].frame());
+        let next = (i + 1 < n).then(|| self.slides[i + 1].frame());
+        render(&self.s, i, self.slides[i].frame(), prev, next, tq, &mut self.outs[i]);
         let o = &self.outs[i];
         let img = egui::ColorImage::from_rgb([o.width() as usize, o.height() as usize], o.as_raw());
         match &mut self.texs[i] {
@@ -155,13 +221,30 @@ impl App {
         self.keys[i] = Some(key);
     }
 
+    fn start_export(&mut self, dir: PathBuf, as_video: bool) {
+        let s = self.s.clone();
+        let inputs: Vec<String> = self.paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let secs = as_video.then_some(self.export_secs);
+        let t0 = self.last_tq.max(0.0);
+        let state = self.export_state.clone();
+        *state.lock().unwrap() = ExportState::default();
+        self.exporting = true;
+        self.export_msg = None;
+        let dir = dir.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            let r = export(&s, &inputs, &dir, secs, t0, &mut |p| state.lock().unwrap().progress = p);
+            state.lock().unwrap().done =
+                Some(r.map(|files| format!("Wrote {} files to {dir}", files.len())));
+        });
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Images");
+            ui.heading("Images and videos");
             ui.horizontal(|ui| {
                 if ui.button("Add images…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("images", &IMAGE_EXTS).pick_files() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("images and videos", &media_exts()).pick_files() {
                         self.add_paths(f);
                     }
                 }
@@ -171,7 +254,7 @@ impl App {
                     }
                 }
             });
-            ui.label("Tip: drop image files onto the window.");
+            ui.label("Tip: drop files onto the window.");
             let mut action: Option<(usize, i32)> = None;
             for (i, p) in self.paths.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -310,6 +393,51 @@ impl App {
             });
 
             ui.separator();
+            ui.heading("Export");
+            match find_ffmpeg() {
+                Some(p) => {
+                    ui.label(format!("ffmpeg: {}", p.display()));
+                }
+                None => {
+                    ui.colored_label(Color32::LIGHT_RED, FFMPEG_HELP);
+                    if ui.button("Locate ffmpeg…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().pick_file() {
+                            set_ffmpeg(Some(f));
+                        }
+                    }
+                }
+            }
+            ui.checkbox(&mut self.export_video, "export MP4 videos (otherwise PNG stills)");
+            if self.export_video {
+                ui.add(egui::Slider::new(&mut self.export_secs, 1.0..=60.0).text("seconds"));
+            }
+            let has_video = self.paths.iter().any(|p| is_video_path(&p.to_string_lossy()));
+            let as_video = self.export_video || has_video;
+            if self.exporting {
+                let p = self.export_state.lock().unwrap().progress;
+                ui.add(egui::ProgressBar::new(p).show_percentage());
+            } else if ui
+                .add_enabled(self.slides.len() >= 2, egui::Button::new("Export…"))
+                .on_disabled_hover_text("Add at least two images or videos")
+                .clicked()
+            {
+                if as_video && find_ffmpeg().is_none() {
+                    self.export_msg = Some(Err(FFMPEG_HELP.to_string()));
+                } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.start_export(dir, as_video);
+                }
+            }
+            match &self.export_msg {
+                Some(Ok(m)) => {
+                    ui.label(m);
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+                None => {}
+            }
+
+            ui.separator();
             if ui.button("Copy CLI flags").clicked() {
                 ctx.copy_text(self.s.to_cli_flags());
             }
@@ -319,7 +447,7 @@ impl App {
     fn carousel(&mut self, ui: &mut egui::Ui, tq: f32) {
         let n = self.slides.len();
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label("Add or drop images to start."));
+            ui.centered_and_justified(|ui| ui.label("Add or drop images or videos to start."));
             return;
         }
         let avail = ui.available_rect_before_wrap().shrink(16.0);
@@ -416,12 +544,22 @@ impl eframe::App for App {
         }
         // Quantise to 30 steps/s so we do not re-render faster than a video would.
         let tq = (self.t * FPS as f32).floor() / FPS as f32;
+        if self.animate && tq != self.last_tq {
+            self.slides.iter_mut().for_each(Media::advance);
+        }
+        self.last_tq = tq;
+        if self.exporting {
+            if let Some(r) = self.export_state.lock().unwrap().done.take() {
+                self.exporting = false;
+                self.export_msg = Some(r);
+            }
+        }
 
         egui::Panel::left("controls").default_size(320.0).show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.carousel(ui, tq));
 
         let moving = (self.pos - self.target as f32).abs() > 0.0005;
-        if self.animate || moving {
+        if self.animate || moving || self.exporting {
             ctx.request_repaint();
         }
     }
@@ -431,7 +569,7 @@ fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let paths = if args.is_empty() {
         let mut v: Vec<PathBuf> = std::fs::read_dir("assets")
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_image(p)).collect())
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_media(p)).collect())
             .unwrap_or_default();
         v.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         v.truncate(4);

@@ -4,10 +4,6 @@
 //! Run with --help for the options.
 
 use grid_transition::*;
-use image::RgbImage;
-use std::fs;
-use std::io::Write;
-use std::process::{Child, Command, Stdio};
 
 const HELP: &str = "\
 usage: grid-transition <outdir> [options] <input1> <input2> [more...]
@@ -95,55 +91,21 @@ fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
     (outdir, s, secs, positional)
 }
 
-fn spawn_encoder(path: &str, w: u32) -> Child {
-    Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .args(["-s", &format!("{w}x{H}"), "-r", &FPS.to_string(), "-i", "-"])
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", path])
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("failed to start ffmpeg")
-}
-
 fn main() {
     let (outdir, s, secs, inputs) = parse();
-    fs::create_dir_all(&outdir).expect("cannot create output dir");
-    let secs = secs.or(if inputs.iter().any(|p| is_video_path(p)) { Some(5.0) } else { None });
-    let n = inputs.len();
-    let open = |i: usize| Source::open(&inputs[i]).unwrap_or_else(|e| panic!("{e}"));
-
-    for k in 0..n {
-        let mut a = open(k);
-        let mut prev = (s.bleed_prev && k > 0).then(|| open(k - 1));
-        let mut next = (s.bleed_next && k + 1 < n).then(|| open(k + 1));
-        let mut frame = RgbImage::new(s.out_width(), H);
-
-        let mut one = |t: f32, frame: &mut RgbImage| {
-            let fa = a.next_frame().clone();
-            let fp = prev.as_mut().map(|x| x.next_frame().clone());
-            let fnx = next.as_mut().map(|x| x.next_frame().clone());
-            render(&s, k, &fa, fp.as_ref(), fnx.as_ref(), t, frame);
-        };
-
-        match secs {
-            None => {
-                one(0.0, &mut frame);
-                let path = format!("{outdir}/out_{}.png", k + 1);
-                frame.save(&path).expect("cannot save png");
-                println!("wrote {path}");
-            }
-            Some(secs) => {
-                let path = format!("{outdir}/out_{}.mp4", k + 1);
-                let mut enc = spawn_encoder(&path, s.out_width());
-                let mut stdin = enc.stdin.take().unwrap();
-                for f in 0..(secs * FPS as f32) as u32 {
-                    one(f as f32 / FPS as f32, &mut frame);
-                    stdin.write_all(&frame).unwrap();
-                }
-                drop(stdin);
-                assert!(enc.wait().unwrap().success(), "ffmpeg encode failed");
-                println!("wrote {path}");
-            }
+    let mut last = -1i32;
+    let result = export(&s, &inputs, &outdir, secs, 0.0, &mut |p| {
+        let pct = (p * 100.0) as i32;
+        if pct != last && pct % 10 == 0 {
+            eprintln!("{pct}%");
+            last = pct;
+        }
+    });
+    match result {
+        Ok(files) => files.iter().for_each(|f| println!("wrote {f}")),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
         }
     }
 }

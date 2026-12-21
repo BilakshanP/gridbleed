@@ -7,9 +7,10 @@
 //! `m` columns in, and slide k hides its last `m` columns, so nothing repeats.
 
 use image::{imageops::FilterType, RgbImage};
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
 /// Canvas every input is resized to (cropped to fill). Divisible by every
 /// value in `CELL_CHOICES`.
@@ -327,6 +328,41 @@ pub fn render(
     }
 }
 
+static FFMPEG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Use this ffmpeg instead of searching (None goes back to searching).
+pub fn set_ffmpeg(p: Option<PathBuf>) {
+    *FFMPEG.lock().unwrap() = p;
+}
+
+/// Finds ffmpeg: the path set with `set_ffmpeg`, else PATH, else the usual
+/// install folders (apps launched from Finder do not see Homebrew on PATH).
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Some(p) = FFMPEG.lock().unwrap().clone() {
+        return Some(p);
+    }
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin"] {
+        dirs.push(d.into());
+    }
+    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+pub const FFMPEG_HELP: &str = "ffmpeg was not found. Install it: macOS `brew install ffmpeg`, \
+Windows `winget install Gyan.FFmpeg`, Debian/Ubuntu `sudo apt install ffmpeg`.";
+
+fn ffmpeg_cmd() -> Result<Command, String> {
+    find_ffmpeg().map(Command::new).ok_or_else(|| FFMPEG_HELP.to_string())
+}
+
+pub fn is_media_path(path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    VIDEO_EXTS.contains(&ext.as_str()) || IMAGE_EXTS.contains(&ext.as_str())
+}
+
 pub fn is_video_path(path: &str) -> bool {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     VIDEO_EXTS.contains(&ext.as_str())
@@ -350,7 +386,7 @@ impl Source {
             let vf = format!(
                 "scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS}"
             );
-            let mut child = Command::new("ffmpeg")
+            let mut child = ffmpeg_cmd()?
                 .args(["-loglevel", "error", "-stream_loop", "-1", "-i", path])
                 .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
                 .stdout(Stdio::piped())
@@ -368,12 +404,12 @@ impl Source {
     }
 
     /// Advance one frame and return it.
-    pub fn next_frame(&mut self) -> &RgbImage {
+    pub fn next_frame(&mut self) -> Result<&RgbImage, String> {
         match self {
-            Source::Still(img) => img,
+            Source::Still(img) => Ok(img),
             Source::Video { out, frame, .. } => {
-                out.read_exact(&mut **frame).expect("video decode ended unexpectedly");
-                frame
+                out.read_exact(&mut **frame).map_err(|e| format!("video decode failed: {e}"))?;
+                Ok(frame)
             }
         }
     }
@@ -386,4 +422,78 @@ impl Drop for Source {
             let _ = child.wait();
         }
     }
+}
+
+fn render_step(
+    s: &Settings,
+    k: usize,
+    a: &mut Source,
+    prev: &mut Option<Source>,
+    next: &mut Option<Source>,
+    t: f32,
+    frame: &mut RgbImage,
+) -> Result<(), String> {
+    let fa = a.next_frame()?.clone();
+    let fp = match prev { Some(x) => Some(x.next_frame()?.clone()), None => None };
+    let fnx = match next { Some(x) => Some(x.next_frame()?.clone()), None => None };
+    render(s, k, &fa, fp.as_ref(), fnx.as_ref(), t, frame);
+    Ok(())
+}
+
+/// Render every output and write it to `outdir` as `out_N.png` (stills) or
+/// `out_N.mp4` (when `secs` is set, or any input is a video: default 5 s).
+/// Stills are rendered at time `t0`. `progress` receives 0..1.
+/// Returns the files written.
+pub fn export(
+    s: &Settings,
+    inputs: &[String],
+    outdir: &str,
+    secs: Option<f32>,
+    t0: f32,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(outdir).map_err(|e| format!("cannot create {outdir}: {e}"))?;
+    let n = inputs.len();
+    let secs = secs.or(if inputs.iter().any(|p| is_video_path(p)) { Some(5.0) } else { None });
+    let frames = secs.map(|x| ((x * FPS as f32) as u32).max(1)).unwrap_or(1);
+    let mut wrote = Vec::new();
+
+    for k in 0..n {
+        let mut a = Source::open(&inputs[k])?;
+        let mut prev = if s.bleed_prev && k > 0 { Some(Source::open(&inputs[k - 1])?) } else { None };
+        let mut next = if s.bleed_next && k + 1 < n { Some(Source::open(&inputs[k + 1])?) } else { None };
+        let mut frame = RgbImage::new(s.out_width(), H);
+
+        match secs {
+            None => {
+                render_step(s, k, &mut a, &mut prev, &mut next, t0, &mut frame)?;
+                let path = format!("{outdir}/out_{}.png", k + 1);
+                frame.save(&path).map_err(|e| format!("cannot save {path}: {e}"))?;
+                wrote.push(path);
+                progress((k + 1) as f32 / n as f32);
+            }
+            Some(_) => {
+                let path = format!("{outdir}/out_{}.mp4", k + 1);
+                let mut enc = ffmpeg_cmd()?
+                    .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"])
+                    .args(["-s", &format!("{}x{H}", s.out_width()), "-r", &FPS.to_string(), "-i", "-"])
+                    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", &path])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+                let mut stdin = enc.stdin.take().unwrap();
+                for f in 0..frames {
+                    render_step(s, k, &mut a, &mut prev, &mut next, f as f32 / FPS as f32, &mut frame)?;
+                    stdin.write_all(&frame).map_err(|e| format!("ffmpeg stopped: {e}"))?;
+                    progress((k as f32 + (f + 1) as f32 / frames as f32) / n as f32);
+                }
+                drop(stdin);
+                if !enc.wait().map_err(|e| e.to_string())?.success() {
+                    return Err("ffmpeg encode failed".into());
+                }
+                wrote.push(path);
+            }
+        }
+    }
+    Ok(wrote)
 }

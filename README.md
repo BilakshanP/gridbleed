@@ -57,14 +57,15 @@ desktop with OpenGL (X11 or Wayland).
 
 ## Using the editor
 
-1. Click **Add images…** or **Open folder…**, or drag image files onto the
-   window. The images are shown in the order listed. Use the arrows to reorder.
+1. Click **Add images…** or **Open folder…**, or drag image or video files
+   onto the window. The images are shown in the order listed. Use the arrows to reorder.
 2. Drag the picture with the mouse to swipe through the carousel. Stop halfway
    to see a seam between two images.
 3. Adjust the settings on the left. They update live.
 
-No sample images are included. Use your own photos (JPEG, PNG or WebP).
-Landscape photos work best, and every image is cropped to 1296 x 720.
+No sample images are included. Use your own photos (JPEG, PNG or WebP) or
+videos (MP4, MOV, WebM, MKV or M4V). Landscape works best, and every input is
+cropped to 1296 x 720. Videos loop and play in step with each other.
 
 Main settings:
 
@@ -77,11 +78,31 @@ Main settings:
 - **cell size, grid lines, hold times, seed:** look and animation speed.
 - **Copy CLI flags:** copies the command-line flags for the current look.
 
+## Video and export
+
+Videos and MP4 export need [ffmpeg](https://ffmpeg.org), which is not bundled.
+Install it once:
+
+| System | Command |
+|---|---|
+| macOS | `brew install ffmpeg` |
+| Windows | `winget install Gyan.FFmpeg` |
+| Debian or Ubuntu | `sudo apt install ffmpeg` |
+
+The editor looks for it on your PATH and in the usual install folders. If it
+cannot find it, the **Export** section shows the install command and a
+**Locate ffmpeg…** button.
+
+Click **Export…** to write the current look. Pick PNG stills (the frame shown
+now) or tick **export MP4 videos** and set the length. Videos as input always
+export as MP4. Files are named `out_1`, `out_2`, and so on, in the folder you
+choose. PNG export needs no ffmpeg.
+
 ## Command line
 
-The command-line tool renders PNG stills or MP4 videos. It is not in the
-downloads, so build it from source (see below). It needs `ffmpeg` on your PATH
-for MP4 output and for video inputs.
+The command-line tool renders PNG stills or MP4 videos with the same settings.
+It is not in the downloads, so build it from source (see below). It needs
+ffmpeg for MP4 output and for video inputs.
 
 ```
 # stills
