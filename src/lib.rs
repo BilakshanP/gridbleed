@@ -396,6 +396,53 @@ pub fn is_media_path(path: &str) -> bool {
     VIDEO_EXTS.contains(&ext.as_str()) || IMAGE_EXTS.contains(&ext.as_str())
 }
 
+/// Every image or video directly inside `dir`, in natural name order
+/// ("2.jpg" before "10.jpg"). This is what "Open folder" loads.
+pub fn list_media(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_media_path(&p.to_string_lossy()))
+        .collect();
+    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    Ok(files)
+}
+
+/// Compare file names so that "2.jpg" sorts before "10.jpg".
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let num = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut n = 0u64;
+                    while let Some(c) = it.peek().copied().filter(|c| c.is_ascii_digit()) {
+                        n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
+                        it.next();
+                    }
+                    n
+                };
+                match num(&mut a).cmp(&num(&mut b)) {
+                    std::cmp::Ordering::Equal => {}
+                    o => return o,
+                }
+            }
+            (Some(x), Some(y)) => {
+                match x.cmp(&y) {
+                    std::cmp::Ordering::Equal => {}
+                    o => return o,
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
 pub fn is_video_path(path: &str) -> bool {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     VIDEO_EXTS.contains(&ext.as_str())
@@ -577,6 +624,29 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["10.jpg", "2.jpg", "1.jpg", "a10.png", "a9.png"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["1.jpg", "2.jpg", "10.jpg", "a9.png", "a10.png"]);
+    }
+
+    #[test]
+    fn list_media_filters_and_sorts() {
+        let dir = std::env::temp_dir().join(format!("gridbleed_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["10.png", "2.jpg", "notes.txt", "clip.mp4"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let names: Vec<String> = list_media(&dir)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(names, ["2.jpg", "10.png", "clip.mp4"]);
+    }
 
     fn solid(w: u32, h: u32, v: u8) -> RgbImage {
         RgbImage::from_pixel(w, h, image::Rgb([v, v, v]))

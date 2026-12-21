@@ -9,45 +9,10 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, TextureOptions, Vec2};
 use grid_transition::*;
 use image::RgbImage;
-use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// Compare file names so that "2.jpg" sorts before "10.jpg".
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, _) => return Ordering::Less,
-            (_, None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let num = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut n = 0u64;
-                    while let Some(c) = it.peek().copied().filter(|c| c.is_ascii_digit()) {
-                        n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
-                        it.next();
-                    }
-                    n
-                };
-                match num(&mut a).cmp(&num(&mut b)) {
-                    Ordering::Equal => {}
-                    o => return o,
-                }
-            }
-            (Some(x), Some(y)) => {
-                match x.cmp(&y) {
-                    Ordering::Equal => {}
-                    o => return o,
-                }
-                a.next();
-                b.next();
-            }
-        }
-    }
-}
 
 fn is_media(p: &std::path::Path) -> bool {
     is_media_path(&p.to_string_lossy())
@@ -263,13 +228,15 @@ impl App {
     }
 
     fn open_folder(&mut self, dir: PathBuf) {
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_media(p)).collect();
-        files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        self.paths.clear();
-        self.natives.clear();
-        self.slides.clear();
-        self.add_paths(files);
+        match list_media(&dir) {
+            Ok(files) => {
+                self.paths.clear();
+                self.natives.clear();
+                self.slides.clear();
+                self.add_paths(files);
+            }
+            Err(e) => self.message = e,
+        }
     }
 
     fn render_slide(&mut self, ctx: &egui::Context, i: usize, tq: f32) {
@@ -697,17 +664,19 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
-    let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
-    let paths = if args.is_empty() {
-        let mut v: Vec<PathBuf> = std::fs::read_dir("assets")
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_media(p)).collect())
-            .unwrap_or_default();
-        v.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        v.truncate(4);
-        v
-    } else {
-        args
-    };
+    // Arguments are files or folders (a folder loads like "Open folder…").
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for a in std::env::args().skip(1).map(PathBuf::from) {
+        if a.is_dir() {
+            paths.extend(list_media(&a).unwrap_or_default());
+        } else {
+            paths.push(a);
+        }
+    }
+    if paths.is_empty() {
+        paths = list_media(std::path::Path::new("assets")).unwrap_or_default();
+        paths.truncate(4);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("Grid bleed"),
         ..Default::default()

@@ -7,7 +7,11 @@ use grid_transition::*;
 
 const HELP: &str = "\
 usage: grid-transition <outdir> [options] <input1> <input2> [more...]
+       grid-transition <outdir> [options] --folder <dir>
 
+  --folder DIR        use every image/video in DIR, in natural name order
+                      (alias --dir). Same as 'Open folder' in the editor.
+                      Extra input files are added after them.
   --secs N            write mp4s of N seconds (default: png stills if all inputs are images)
   --sides S           next | prev | both | none            (default both)
   --overlap F         shared fraction of width per side    (default 0.2)
@@ -37,10 +41,11 @@ fn pair(v: &str) -> [f32; 2] {
 }
 
 fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
+    let mut folder: Option<String> = None;
     let mut size: Option<[u32; 2]> = None;
     let mut height: Option<u32> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") || args.len() < 3 {
+    if args.iter().any(|a| a == "--help" || a == "-h") || args.len() < 2 {
         eprint!("{HELP}");
         std::process::exit(2);
     }
@@ -69,6 +74,7 @@ fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
                     s.cell = v.parse().expect("--cell: integer");
                     assert!(s.cell >= 4 && s.cell % 2 == 0, "--cell must be an even number, 4 or more");
                 }
+                "--folder" | "--dir" => folder = Some(v.to_string()),
                 "--size" => {
                     let (w, h) = v.split_once('x').expect("--size: WIDTHxHEIGHT");
                     size = Some([w.parse().expect("bad width"), h.parse().expect("bad height")]);
@@ -97,8 +103,18 @@ fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
             i += 1;
         }
     }
-    assert!(positional.len() >= 3, "need an output dir and at least 2 inputs");
+    assert!(!positional.is_empty(), "need an output dir");
     let outdir = positional.remove(0);
+    if let Some(dir) = folder {
+        let mut files: Vec<String> = list_media(std::path::Path::new(&dir))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        files.append(&mut positional);
+        positional = files;
+    }
+    assert!(positional.len() >= 2, "need at least 2 inputs (folder has fewer than 2 images or videos?)");
     s.size = match size {
         Some(sz) => sz,
         None => {

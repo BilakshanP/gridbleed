@@ -163,6 +163,9 @@ cargo run --release -- output/stills a.jpg b.jpg c.jpg
 # animated videos, 5 seconds each
 cargo run --release -- output/video --secs 5 a.jpg b.jpg c.jpg
 
+# use every image and video in a folder, in natural name order (2 before 10)
+cargo run --release -- output/stills --folder photos/
+
 # keep the originals' size (the default), or choose one
 cargo run --release -- output/video --height 1080 --fps 24 a.mp4 b.mp4 c.mp4
 
@@ -188,7 +191,8 @@ cargo run --release --features app --bin app
 cargo run --release -- output/stills a.jpg b.jpg c.jpg
 ```
 
-The editor also accepts image and video paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
+The editor also accepts folders (a folder loads like **Open folder…**) and
+image and video paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
 If a folder named `assets/` exists next to where you run it, the editor loads
 up to four images from it at start.
 
