@@ -83,7 +83,7 @@ Two more things to know:
 - The output is trimmed to a whole number of cells (centred), so a 1080p
   video with 24 px cells stays 1920 x 1080 but with 36 px cells becomes
   1908 x 1080. The size is shown under the cell size slider.
-- Sides are capped at 8192 px for the preview.
+- Outputs are capped at 8192 px on the longest side.
 
 Main settings:
 
