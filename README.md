@@ -63,8 +63,25 @@ desktop with OpenGL (X11 or Wayland).
    to see a seam between two images.
 3. Adjust the settings on the left. They update live.
 
-No sample images are included. Use your own photos (JPEG, PNG or WebP) or
+No photos are included, only the generated test patterns below. Use your own photos (JPEG, PNG or WebP) or
 videos (MP4, MOV, WebM, MKV or M4V). Videos loop and play in step with each other.
+
+### Test files
+
+Generate test patterns (RGB test card, colour bars and a numbered pattern) so
+you can try the editor without your own media. You need
+[uv](https://docs.astral.sh/uv/); it fetches a copy of ffmpeg for the script, so
+nothing else needs installing:
+
+```
+uv run testdata/make.py
+```
+
+This writes into `testdata/` (not tracked by git):
+
+- `*_1080p.mp4` and `*_1080p.png`: matching 1920 x 1080 files (the ideal case).
+- `rgb_720p.mp4`: same aspect ratio, smaller (gets scaled).
+- `testsrc2_4x3.png` and `rgb_portrait.png`: different aspect ratios (get cropped).
 
 ### Resolution and quality
 
