@@ -672,4 +672,108 @@ mod tests {
         assert!(out.as_raw().iter().all(|&v| ok(v)));
         assert_eq!((out.width(), out.height()), (s.out_width(), s.out_height()));
     }
+
+    /// Each source pixel encodes (slide, x, y) in its colour so we can tell
+    /// exactly which source cell ended up where.
+    fn coded(j: u32, w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| {
+            let v = (j << 18) | (y << 9) | x;
+            image::Rgb([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+        })
+    }
+
+    fn decode(p: &image::Rgb<u8>) -> (u32, u32, u32) {
+        let v = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+        (v >> 18, v & 0x1ff, (v >> 9) & 0x1ff)
+    }
+
+    /// Every source cell must be shown at most once across all outputs.
+    fn assert_no_repeats(s: &Settings, n: usize, t: f32) {
+        let slides: Vec<RgbImage> = (0..n as u32).map(|j| coded(j, s.size[0], s.size[1])).collect();
+        let cell = s.cell_px();
+        let mut seen = std::collections::HashMap::new();
+        for k in 0..n {
+            let prev = (k > 0).then(|| &slides[k - 1]);
+            let next = (k + 1 < n).then(|| &slides[k + 1]);
+            let mut out = RgbImage::new(1, 1);
+            render(s, k, &slides[k], prev, next, t, &mut out);
+            for cy in 0..out.height() / cell {
+                for cx in 0..out.width() / cell {
+                    // Centre pixel of the cell, away from the grid lines.
+                    let (j, x, y) = decode(out.get_pixel(cx * cell + cell / 2, cy * cell + cell / 2));
+                    if let Some(prev_at) = seen.insert((j, x, y), (k, cx, cy)) {
+                        panic!(
+                            "source cell (slide {j}, x {x}, y {y}) shown twice: output {} cell ({},{}) and output {k} cell ({cx},{cy}) \
+                             [sides next={} prev={}, cell {cell}, overlap {}, t {t}]",
+                            prev_at.0, prev_at.1, prev_at.2, s.bleed_next, s.bleed_prev, s.overlap
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_source_cell_is_shown_twice() {
+        for (next, prev) in [(true, true), (true, false), (false, true)] {
+            for cell in [20u32, 24, 36] {
+                for overlap in [0.1f32, 0.2, 0.4] {
+                    for t in [0.0f32, 0.7, 2.3] {
+                        let s = Settings {
+                            size: [480, 264],
+                            cell,
+                            overlap,
+                            bleed_next: next,
+                            bleed_prev: prev,
+                            density: 0.5,
+                            ..Settings::default()
+                        };
+                        assert_no_repeats(&s, 3, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The 10x10 example from the design notes: a 5% overlap is one column.
+    /// A's last column and B's first column swap complementary cells per row.
+    #[test]
+    fn spec_example_10x10() {
+        let s = Settings {
+            size: [240, 240],
+            cell: 24,
+            overlap: 0.05,
+            bleed_next: true,
+            bleed_prev: true,
+            density: 0.5,
+            ..Settings::default()
+        };
+        assert_eq!((s.cols(), s.rows(), s.zone_cols()), (10, 10, 1));
+        let (a, b) = (coded(0, 240, 240), coded(1, 240, 240));
+        let (mut oa, mut ob) = (RgbImage::new(1, 1), RgbImage::new(1, 1));
+        render(&s, 0, &a, None, Some(&b), 0.0, &mut oa);
+        render(&s, 1, &b, Some(&a), None, 0.0, &mut ob);
+        let label = |img: &RgbImage, c: u32, r: u32| {
+            let (j, x, y) = decode(img.get_pixel(c * 24 + 12, r * 24 + 12));
+            format!("{}.{}.{}", if j == 0 { 'a' } else { 'b' }, y / 24, x / 24)
+        };
+        let mut swapped = 0;
+        for r in 0..10 {
+            let (a9, b0) = (label(&oa, 9, r), label(&ob, 0, r));
+            let sw = a9 == format!("b.{r}.0");
+            // Complementary: A takes b.r.0 exactly when B takes a.r.9.
+            assert_eq!(sw, b0 == format!("a.{r}.9"), "row {r}: {a9} / {b0}");
+            if !sw {
+                assert_eq!((a9.as_str(), b0.as_str()), (format!("a.{r}.9").as_str(), format!("b.{r}.0").as_str()));
+            }
+            swapped += sw as u32;
+            // Everything outside that column is untouched.
+            for c in 0..9 {
+                assert_eq!(label(&oa, c, r), format!("a.{r}.{c}"));
+                assert_eq!(label(&ob, c + 1, r), format!("b.{r}.{}", c + 1));
+            }
+            println!("row {r}: A last = {a9}   B first = {b0}");
+        }
+        println!("{swapped} of 10 rows swapped");
+    }
 }
