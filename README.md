@@ -64,8 +64,26 @@ desktop with OpenGL (X11 or Wayland).
 3. Adjust the settings on the left. They update live.
 
 No sample images are included. Use your own photos (JPEG, PNG or WebP) or
-videos (MP4, MOV, WebM, MKV or M4V). Landscape works best, and every input is
-cropped to 1296 x 720. Videos loop and play in step with each other.
+videos (MP4, MOV, WebM, MKV or M4V). Videos loop and play in step with each other.
+
+### Resolution and quality
+
+Nothing is downsized unless you ask. The output uses the **first file's own
+resolution**, and the **Output size** section lets you pick a lower one (2160p,
+1440p, 1080p, 720p or 480p, keeping the first file's aspect ratio). Lower sizes
+preview and export faster.
+
+For the best results use files that share **the same resolution and the same
+aspect ratio**. Any file that differs is scaled to fill the output and then
+cropped in the centre to fit. The file list marks these files with a yellow
+note, so you can see which ones are being cropped.
+
+Two more things to know:
+
+- The output is trimmed to a whole number of cells (centred), so a 1080p
+  video with 24 px cells stays 1920 x 1080 but with 36 px cells becomes
+  1908 x 1080. The size is shown under the cell size slider.
+- Sides are capped at 8192 px for the preview.
 
 Main settings:
 
@@ -101,6 +119,8 @@ choose. PNG export needs no ffmpeg.
 ## Command line
 
 The command-line tool renders PNG stills or MP4 videos with the same settings.
+The output size defaults to the first input's own size (`--size WxH` or
+`--height N` change it).
 It is not in the downloads, so build it from source (see below). It needs
 ffmpeg for MP4 output and for video inputs.
 
@@ -110,6 +130,9 @@ cargo run --release -- output/stills a.jpg b.jpg c.jpg
 
 # animated videos, 5 seconds each
 cargo run --release -- output/video --secs 5 a.jpg b.jpg c.jpg
+
+# keep the originals' size (the default), or choose one
+cargo run --release -- output/video --height 1080 --fps 24 a.mp4 b.mp4 c.mp4
 
 # see every option
 cargo run --release -- --help

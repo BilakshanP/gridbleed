@@ -12,12 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
-/// Canvas every input is resized to (cropped to fill). Divisible by every
-/// value in `CELL_CHOICES`.
-pub const W: u32 = 1296;
-pub const H: u32 = 720;
+/// Default frame rate for video output.
 pub const FPS: u32 = 30;
-pub const CELL_CHOICES: [u32; 7] = [8, 12, 16, 24, 36, 48, 72];
+/// Longest side we allow (GPU texture limit for the preview).
+pub const MAX_SIDE: u32 = 8192;
 pub const VIDEO_EXTS: [&str; 5] = ["mp4", "mov", "webm", "mkv", "m4v"];
 pub const IMAGE_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 
@@ -51,6 +49,12 @@ impl Shape {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Size every input is brought to (scaled to fill, then centre-cropped), in
+    /// pixels. Use `fit_size` to pick it from the first input.
+    pub size: [u32; 2],
+    /// Frame rate for video playback and export.
+    pub fps: u32,
+    /// Cell size in pixels (even numbers only).
     pub cell: u32,
     /// Fraction of the slide width shared with each neighbour.
     pub overlap: f32,
@@ -86,6 +90,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            size: [1296, 720],
+            fps: FPS,
             cell: 24,
             overlap: 0.2,
             bleed_next: true,
@@ -119,12 +125,25 @@ impl Settings {
         0.45
     }
 
+    /// The grid canvas: `size` snapped down to whole cells, centre-cropped.
+    /// Returns (width, height, x offset, y offset) into the source frame.
+    pub fn canvas(&self) -> (u32, u32, u32, u32) {
+        let c = self.cell.max(2) & !1;
+        let (cw, ch) = (self.size[0] / c * c, self.size[1] / c * c);
+        (cw, ch, (self.size[0] - cw) / 2, (self.size[1] - ch) / 2)
+    }
+
     pub fn cols(&self) -> u32 {
-        W / self.cell
+        self.canvas().0 / self.cell_px()
     }
 
     pub fn rows(&self) -> u32 {
-        H / self.cell
+        self.canvas().1 / self.cell_px()
+    }
+
+    /// Cell size, forced even so video encoders accept the dimensions.
+    pub fn cell_px(&self) -> u32 {
+        (self.cell.max(2)) & !1
     }
 
     /// Width of one merge zone, in cell columns.
@@ -135,8 +154,14 @@ impl Settings {
 
     /// Output width in pixels. Equal for every slide.
     pub fn out_width(&self) -> u32 {
+        let cw = self.canvas().0;
         // With both sides on, the seam swaps cells in place, so nothing is cropped.
-        if self.sides() == 2 { W } else { W - self.zone_cols() * self.cell * self.sides() }
+        if self.sides() == 2 { cw } else { cw - self.zone_cols() * self.cell_px() * self.sides() }
+    }
+
+    /// Output height in pixels.
+    pub fn out_height(&self) -> u32 {
+        self.canvas().1
     }
 
     /// CLI flags that reproduce these settings.
@@ -148,10 +173,10 @@ impl Settings {
             (false, false) => "none",
         };
         format!(
-            "--cell {} --overlap {:.3} --sides {} --shape {} --angle {:.0} --reach {:.2} --soft {:.2} \
+            "--size {}x{} --fps {} --cell {} --overlap {:.3} --sides {} --shape {} --angle {:.0} --reach {:.2} --soft {:.2} \
              --density {:.2} --fade {:.2} --center {:.2},{:.2} --radius {:.2} --cut-offset {:.2},{:.2} \
              --cut-radius {:.2} --wave {:.1},{:.2} --hold {:.2},{:.2} --seed {} --grid {:.2}",
-            self.cell, self.overlap, sides, self.shape.name(), self.angle_deg, self.reach,
+            self.size[0], self.size[1], self.fps, self.cell, self.overlap, sides, self.shape.name(), self.angle_deg, self.reach,
             self.softness, self.density, self.fade, self.center[0], self.center[1], self.radius,
             self.cut_offset[0], self.cut_offset[1], self.cut_radius, self.wave_freq,
             self.wave_amp, self.min_hold, self.max_hold, self.seed, self.grid_alpha
@@ -249,7 +274,7 @@ fn cell_pops(s: &Settings, cx: u32, cy: u32, seam: u32, t: f32, p: f32) -> bool 
 }
 
 /// Render output `k`. `a` is slide k; `prev` and `next` are its neighbours
-/// (None at the ends). `out` is resized if it has the wrong shape.
+/// (None at the ends). All frames must be `s.size`. `out` is resized if needed.
 pub fn render(
     s: &Settings,
     k: usize,
@@ -259,21 +284,22 @@ pub fn render(
     t: f32,
     out: &mut RgbImage,
 ) {
-    let cell = s.cell;
+    let cell = s.cell_px();
+    let (cw, ch, ox, oy) = s.canvas();
     let ow = s.out_width();
-    if out.width() != ow || out.height() != H {
-        *out = RgbImage::new(ow, H);
+    if out.width() != ow || out.height() != ch {
+        *out = RgbImage::new(ow, ch);
     }
     let m = s.zone_cols();
     let mpx = m * cell;
     let ocols = ow / cell;
-    let rows = s.rows();
+    let rows = ch / cell;
     let both = s.bleed_next && s.bleed_prev;
     // One-way bleed (next only): slides after the first lose the head that the
     // previous slide consumed. With both sides nothing is cropped.
     let lc = if k > 0 && s.bleed_next && !both { mpx } else { 0 };
 
-    let stride_src = (W * 3) as usize;
+    let stride_src = (s.size[0] * 3) as usize;
     let stride_out = (ow * 3) as usize;
     let row_bytes = (cell * 3) as usize;
     let dst = out.as_mut();
@@ -301,13 +327,13 @@ pub fn render(
                     let p = bleed_field(s, cx, cy, !both);
                     if cell_pops(s, cx, cy, (k as u32).wrapping_sub(1), t, p) {
                         buf = pv.as_raw();
-                        sx = W - mpx + cx * cell; // tail of the previous slide
+                        sx = cw - mpx + cx * cell; // tail of the previous slide
                     }
                 }
             }
             for r in 0..cell {
                 let y = (cy * cell + r) as usize;
-                let so = y * stride_src + (sx * 3) as usize;
+                let so = (y + oy as usize) * stride_src + ((sx + ox) * 3) as usize;
                 let d = y * stride_out + (cx * cell * 3) as usize;
                 dst[d..d + row_bytes].copy_from_slice(&buf[so..so + row_bytes]);
             }
@@ -316,7 +342,7 @@ pub fn render(
 
     // Grid lines.
     let f = 1.0 - s.grid_alpha;
-    for y in 0..H as usize {
+    for y in 0..ch as usize {
         let row = &mut dst[y * stride_out..(y + 1) * stride_out];
         if y as u32 % cell == 0 {
             row.iter_mut().for_each(|v| *v = (*v as f32 * f) as u8);
@@ -368,10 +394,50 @@ pub fn is_video_path(path: &str) -> bool {
     VIDEO_EXTS.contains(&ext.as_str())
 }
 
-pub fn load_image(path: &str) -> Result<RgbImage, String> {
-    image::open(path)
-        .map_err(|e| format!("cannot open {path}: {e}"))
-        .map(|i| i.resize_to_fill(W, H, FilterType::Lanczos3).to_rgb8())
+/// Load an image at exactly `size`. Images already that size are not resampled.
+pub fn load_image(path: &str, size: [u32; 2]) -> Result<RgbImage, String> {
+    let img = image::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    if img.width() == size[0] && img.height() == size[1] {
+        Ok(img.to_rgb8())
+    } else {
+        Ok(img.resize_to_fill(size[0], size[1], FilterType::Lanczos3).to_rgb8())
+    }
+}
+
+/// Pixel size of an image or video (after any rotation metadata).
+pub fn source_size(path: &str) -> Result<[u32; 2], String> {
+    if !is_video_path(path) {
+        return image::image_dimensions(path)
+            .map(|(w, h)| [w, h])
+            .map_err(|e| format!("cannot read {path}: {e}"));
+    }
+    // Let ffmpeg decode one frame (it applies rotation) and read the PNG size.
+    let out = ffmpeg_cmd()?
+        .args(["-loglevel", "error", "-i", path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+    image::load_from_memory(&out.stdout)
+        .map(|i| [i.width(), i.height()])
+        .map_err(|_| format!("could not read the first frame of {path}"))
+}
+
+/// Pick an even output size from an input size. `height` rescales to that
+/// height keeping the aspect ratio; None keeps the original size.
+/// Sides are capped at `MAX_SIDE`.
+pub fn fit_size(native: [u32; 2], height: Option<u32>) -> [u32; 2] {
+    let (mut w, mut h) = (native[0] as f64, native[1] as f64);
+    if let Some(th) = height {
+        w = w * th as f64 / h;
+        h = th as f64;
+    }
+    let cap = MAX_SIDE as f64 / w.max(h);
+    if cap < 1.0 {
+        w *= cap;
+        h *= cap;
+    }
+    [(w.round() as u32 & !1).max(2), (h.round() as u32 & !1).max(2)]
 }
 
 /// A still image, or a looping video decoded through ffmpeg.
@@ -381,10 +447,12 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn open(path: &str) -> Result<Source, String> {
+    /// Open `path` at `size`, decoding video at `fps`.
+    pub fn open(path: &str, size: [u32; 2], fps: u32) -> Result<Source, String> {
+        let [w, h] = size;
         if is_video_path(path) {
             let vf = format!(
-                "scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS}"
+                "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}"
             );
             let mut child = ffmpeg_cmd()?
                 .args(["-loglevel", "error", "-stream_loop", "-1", "-i", path])
@@ -393,9 +461,9 @@ impl Source {
                 .spawn()
                 .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
             let out = child.stdout.take().unwrap();
-            Ok(Source::Video { child, out, frame: RgbImage::new(W, H) })
+            Ok(Source::Video { child, out, frame: RgbImage::new(w, h) })
         } else {
-            load_image(path).map(Source::Still)
+            load_image(path, size).map(Source::Still)
         }
     }
 
@@ -455,14 +523,14 @@ pub fn export(
     std::fs::create_dir_all(outdir).map_err(|e| format!("cannot create {outdir}: {e}"))?;
     let n = inputs.len();
     let secs = secs.or(if inputs.iter().any(|p| is_video_path(p)) { Some(5.0) } else { None });
-    let frames = secs.map(|x| ((x * FPS as f32) as u32).max(1)).unwrap_or(1);
+    let frames = secs.map(|x| ((x * s.fps as f32) as u32).max(1)).unwrap_or(1);
     let mut wrote = Vec::new();
 
     for k in 0..n {
-        let mut a = Source::open(&inputs[k])?;
-        let mut prev = if s.bleed_prev && k > 0 { Some(Source::open(&inputs[k - 1])?) } else { None };
-        let mut next = if s.bleed_next && k + 1 < n { Some(Source::open(&inputs[k + 1])?) } else { None };
-        let mut frame = RgbImage::new(s.out_width(), H);
+        let mut a = Source::open(&inputs[k], s.size, s.fps)?;
+        let mut prev = if s.bleed_prev && k > 0 { Some(Source::open(&inputs[k - 1], s.size, s.fps)?) } else { None };
+        let mut next = if s.bleed_next && k + 1 < n { Some(Source::open(&inputs[k + 1], s.size, s.fps)?) } else { None };
+        let mut frame = RgbImage::new(s.out_width(), s.out_height());
 
         match secs {
             None => {
@@ -476,14 +544,15 @@ pub fn export(
                 let path = format!("{outdir}/out_{}.mp4", k + 1);
                 let mut enc = ffmpeg_cmd()?
                     .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"])
-                    .args(["-s", &format!("{}x{H}", s.out_width()), "-r", &FPS.to_string(), "-i", "-"])
+                    .args(["-s", &format!("{}x{}", s.out_width(), s.out_height())])
+                    .args(["-r", &s.fps.to_string(), "-i", "-"])
                     .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", &path])
                     .stdin(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
                 let mut stdin = enc.stdin.take().unwrap();
                 for f in 0..frames {
-                    render_step(s, k, &mut a, &mut prev, &mut next, f as f32 / FPS as f32, &mut frame)?;
+                    render_step(s, k, &mut a, &mut prev, &mut next, f as f32 / s.fps as f32, &mut frame)?;
                     stdin.write_all(&frame).map_err(|e| format!("ffmpeg stopped: {e}"))?;
                     progress((k as f32 + (f + 1) as f32 / frames as f32) / n as f32);
                 }

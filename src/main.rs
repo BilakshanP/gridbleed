@@ -11,7 +11,10 @@ usage: grid-transition <outdir> [options] <input1> <input2> [more...]
   --secs N            write mp4s of N seconds (default: png stills if all inputs are images)
   --sides S           next | prev | both | none            (default both)
   --overlap F         shared fraction of width per side    (default 0.2)
-  --cell N            cell size in px: 8 12 16 24 36 48 72 (default 24)
+  --size WxH          output size in px (default: the first input's own size)
+  --height N          scale to this height, keeping the first input's aspect ratio
+  --fps N             video frame rate                     (default 30)
+  --cell N            cell size in px, even number         (default 24)
   --shape NAME        block | band | circle | crescent | wave (default block)
   --angle DEG         direction of increasing bleed        (default 45)
   --reach F           band/wave coverage 0..1              (default 0.5)
@@ -34,6 +37,8 @@ fn pair(v: &str) -> [f32; 2] {
 }
 
 fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
+    let mut size: Option<[u32; 2]> = None;
+    let mut height: Option<u32> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") || args.len() < 3 {
         eprint!("{HELP}");
@@ -62,8 +67,14 @@ fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
                 "--overlap" => s.overlap = f(),
                 "--cell" => {
                     s.cell = v.parse().expect("--cell: integer");
-                    assert!(CELL_CHOICES.contains(&s.cell), "--cell must be one of {CELL_CHOICES:?}");
+                    assert!(s.cell >= 4 && s.cell % 2 == 0, "--cell must be an even number, 4 or more");
                 }
+                "--size" => {
+                    let (w, h) = v.split_once('x').expect("--size: WIDTHxHEIGHT");
+                    size = Some([w.parse().expect("bad width"), h.parse().expect("bad height")]);
+                }
+                "--height" => height = Some(v.parse().expect("--height: integer")),
+                "--fps" => s.fps = v.parse().expect("--fps: integer"),
                 "--shape" => s.shape = Shape::from_name(v).expect("--shape: block | band | circle | crescent | wave"),
                 "--angle" => s.angle_deg = f(),
                 "--reach" => s.reach = f(),
@@ -88,6 +99,14 @@ fn parse() -> (String, Settings, Option<f32>, Vec<String>) {
     }
     assert!(positional.len() >= 3, "need an output dir and at least 2 inputs");
     let outdir = positional.remove(0);
+    s.size = match size {
+        Some(sz) => sz,
+        None => {
+            let native = source_size(&positional[0]).unwrap_or_else(|e| panic!("{e}"));
+            fit_size(native, height)
+        }
+    };
+    assert!(s.size[0] % 2 == 0 && s.size[1] % 2 == 0, "--size must be even numbers");
     (outdir, s, secs, positional)
 }
 

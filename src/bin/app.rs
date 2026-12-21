@@ -64,11 +64,11 @@ enum Media {
 }
 
 impl Media {
-    fn open(path: &str) -> Result<Media, String> {
+    fn open(path: &str, size: [u32; 2], fps: u32) -> Result<Media, String> {
         if !is_video_path(path) {
-            return load_image(path).map(Media::Still);
+            return load_image(path, size).map(Media::Still);
         }
-        let mut src = Source::open(path)?;
+        let mut src = Source::open(path, size, fps)?;
         let (tx, rx) = sync_channel::<RgbImage>(2);
         std::thread::spawn(move || {
             // Blocks when the app is not consuming, so decoding never runs ahead.
@@ -110,6 +110,10 @@ struct ExportState {
 struct App {
     s: Settings,
     paths: Vec<PathBuf>,
+    /// Original pixel size of each input.
+    natives: Vec<[u32; 2]>,
+    /// Output height choice (None = the first input's original size).
+    res_height: Option<u32>,
     slides: Vec<Media>,
     outs: Vec<RgbImage>,
     texs: Vec<Option<egui::TextureHandle>>,
@@ -134,6 +138,8 @@ impl App {
         let mut app = App {
             s: Settings::default(),
             paths: vec![],
+            natives: vec![],
+            res_height: None,
             slides: vec![],
             outs: vec![],
             texs: vec![],
@@ -155,18 +161,66 @@ impl App {
         app
     }
 
+    fn target_size(&self) -> Option<[u32; 2]> {
+        self.natives.first().map(|n| fit_size(*n, self.res_height))
+    }
+
+    /// Re-open every input at the current size (slow for many large files).
+    fn reload(&mut self) {
+        self.slides.clear();
+        let mut i = 0;
+        while i < self.paths.len() {
+            match Media::open(&self.paths[i].to_string_lossy(), self.s.size, self.s.fps) {
+                Ok(m) => {
+                    self.slides.push(m);
+                    i += 1;
+                }
+                Err(e) => {
+                    self.message = e;
+                    self.paths.remove(i);
+                    self.natives.remove(i);
+                }
+            }
+        }
+        // Dropping the first input changes the target size.
+        if let Some(t) = self.target_size() {
+            if t != self.s.size {
+                self.s.size = t;
+                return self.reload();
+            }
+        }
+        self.resync();
+    }
+
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
             if !is_media(&p) {
                 self.message = format!("skipped {} (not an image or video)", p.display());
                 continue;
             }
-            match Media::open(&p.to_string_lossy()) {
-                Ok(img) => {
+            match source_size(&p.to_string_lossy()) {
+                Ok(sz) => {
                     self.paths.push(p);
-                    self.slides.push(img);
+                    self.natives.push(sz);
                 }
                 Err(e) => self.message = e,
+            }
+        }
+        let Some(t) = self.target_size() else { return self.resync() };
+        if t != self.s.size {
+            self.s.size = t;
+            return self.reload();
+        }
+        // Same size: only open the new ones.
+        while self.slides.len() < self.paths.len() {
+            let i = self.slides.len();
+            match Media::open(&self.paths[i].to_string_lossy(), self.s.size, self.s.fps) {
+                Ok(m) => self.slides.push(m),
+                Err(e) => {
+                    self.message = e;
+                    self.paths.remove(i);
+                    self.natives.remove(i);
+                }
             }
         }
         self.resync();
@@ -174,14 +228,28 @@ impl App {
 
     fn remove(&mut self, i: usize) {
         self.paths.remove(i);
-        self.slides.remove(i);
-        self.resync();
+        self.natives.remove(i);
+        if self.target_size().is_some_and(|t| t == self.s.size) {
+            self.slides.remove(i);
+            self.resync();
+        } else {
+            if let Some(t) = self.target_size() {
+                self.s.size = t;
+            }
+            self.reload();
+        }
     }
 
     fn swap(&mut self, a: usize, b: usize) {
         self.paths.swap(a, b);
-        self.slides.swap(a, b);
-        self.resync();
+        self.natives.swap(a, b);
+        if self.target_size().is_some_and(|t| t == self.s.size) {
+            self.slides.swap(a, b);
+            self.resync();
+        } else {
+            self.s.size = self.target_size().unwrap_or(self.s.size);
+            self.reload();
+        }
     }
 
     fn resync(&mut self) {
@@ -199,6 +267,7 @@ impl App {
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_media(p)).collect();
         files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         self.paths.clear();
+        self.natives.clear();
         self.slides.clear();
         self.add_paths(files);
     }
@@ -255,7 +324,9 @@ impl App {
                 }
             });
             ui.label("Tip: drop files onto the window.");
+            ui.label("Best results: files with the same resolution and aspect ratio. Others are scaled and cropped to match the first file.");
             let mut action: Option<(usize, i32)> = None;
+            let tgt = self.s.size;
             for (i, p) in self.paths.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("{}. {}", i + 1, p.file_name().unwrap_or_default().to_string_lossy()));
@@ -269,6 +340,16 @@ impl App {
                         action = Some((i, 0));
                     }
                 });
+                let n = self.natives[i];
+                if n != tgt {
+                    let aspect = (n[0] as f32 / n[1] as f32) / (tgt[0] as f32 / tgt[1] as f32);
+                    let note = if (aspect - 1.0).abs() > 0.01 {
+                        format!("   {}x{}: different aspect ratio, will be cropped", n[0], n[1])
+                    } else {
+                        format!("   {}x{}: will be scaled to match", n[0], n[1])
+                    };
+                    ui.colored_label(Color32::from_rgb(230, 180, 60), note);
+                }
             }
             match action {
                 Some((i, 0)) => self.remove(i),
@@ -278,6 +359,35 @@ impl App {
             if !self.message.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, &self.message);
             }
+
+            ui.separator();
+            ui.heading("Output size");
+            let before = self.res_height;
+            let label = |h: Option<u32>, nat: Option<[u32; 2]>| match (h, nat) {
+                (_, None) => "original".to_string(),
+                (h, Some(n)) => {
+                    let sz = fit_size(n, h);
+                    match h {
+                        None => format!("original ({}x{})", sz[0], sz[1]),
+                        Some(_) => format!("{}x{}", sz[0], sz[1]),
+                    }
+                }
+            };
+            let nat = self.natives.first().copied();
+            egui::ComboBox::from_label("resolution")
+                .selected_text(label(self.res_height, nat))
+                .show_ui(ui, |ui| {
+                    for h in [None, Some(2160), Some(1440), Some(1080), Some(720), Some(480)] {
+                        ui.selectable_value(&mut self.res_height, h, label(h, nat));
+                    }
+                });
+            if self.res_height != before {
+                if let Some(t) = self.target_size() {
+                    self.s.size = t;
+                    self.reload();
+                }
+            }
+            ui.label("Original keeps full quality. A lower resolution previews and exports faster.");
 
             ui.separator();
             ui.heading("Presets");
@@ -367,13 +477,14 @@ impl App {
 
             ui.separator();
             ui.heading("Cells");
-            egui::ComboBox::from_label("cell size")
-                .selected_text(format!("{} px", self.s.cell))
-                .show_ui(ui, |ui| {
-                    for c in CELL_CHOICES {
-                        ui.selectable_value(&mut self.s.cell, c, format!("{c} px"));
-                    }
-                });
+            ui.add(egui::Slider::new(&mut self.s.cell, 6..=240).step_by(2.0).text("cell size (px)"));
+            let (cw, ch, _, _) = self.s.canvas();
+            ui.label(format!(
+                "Output is {}x{}: trimmed to whole cells (centred).",
+                self.s.out_width(),
+                ch
+            ));
+            let _ = cw;
             ui.add(egui::Slider::new(&mut self.s.grid_alpha, 0.0..=1.0).text("grid lines"));
 
             ui.separator();
@@ -406,6 +517,17 @@ impl App {
                         }
                     }
                 }
+            }
+            let fps_before = self.s.fps;
+            egui::ComboBox::from_label("frame rate")
+                .selected_text(format!("{} fps", self.s.fps))
+                .show_ui(ui, |ui| {
+                    for f in [24, 25, 30, 50, 60] {
+                        ui.selectable_value(&mut self.s.fps, f, format!("{f} fps"));
+                    }
+                });
+            if self.s.fps != fps_before && self.slides.iter().any(|m| matches!(m, Media::Video { .. })) {
+                self.reload();
             }
             ui.checkbox(&mut self.export_video, "export MP4 videos (otherwise PNG stills)");
             if self.export_video {
@@ -451,7 +573,7 @@ impl App {
             return;
         }
         let avail = ui.available_rect_before_wrap().shrink(16.0);
-        let aspect = self.s.out_width() as f32 / H as f32;
+        let aspect = self.s.out_width() as f32 / self.s.out_height() as f32;
         let h = (avail.height() - 40.0).min(avail.width() / aspect).max(50.0);
         let size = Vec2::new(h * aspect, h);
         let rect = Rect::from_center_size(avail.center() - Vec2::new(0.0, 12.0), size);
@@ -543,7 +665,8 @@ impl eframe::App for App {
             self.t += dt;
         }
         // Quantise to 30 steps/s so we do not re-render faster than a video would.
-        let tq = (self.t * FPS as f32).floor() / FPS as f32;
+        let fps = self.s.fps as f32;
+        let tq = (self.t * fps).floor() / fps;
         if self.animate && tq != self.last_tq {
             self.slides.iter_mut().for_each(Media::advance);
         }
