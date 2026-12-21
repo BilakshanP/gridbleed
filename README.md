@@ -83,6 +83,21 @@ This writes into `testdata/` (not tracked by git):
 - `rgb_720p.mp4`: same aspect ratio, smaller (gets scaled).
 - `testsrc2_4x3.png` and `rgb_portrait.png`: different aspect ratios (get cropped).
 
+Open them in the editor by passing the paths (videos need ffmpeg):
+
+```
+# three matching 1080p videos
+cargo run --release --features app --bin app -- testdata/rgb_1080p.mp4 testdata/testsrc2_1080p.mp4 testdata/bars_1080p.mp4
+
+# the same patterns as stills
+cargo run --release --features app --bin app -- testdata/rgb_1080p.png testdata/testsrc2_1080p.png testdata/bars_1080p.png
+
+# mixed sizes, to see the crop and scale warnings
+cargo run --release --features app --bin app -- testdata/rgb_1080p.png testdata/testsrc2_4x3.png testdata/rgb_portrait.png testdata/rgb_720p.mp4
+```
+
+You can also drag the files onto the window, or use **Add images…**.
+
 ### Resolution and quality
 
 Nothing is downsized unless you ask. The output uses the **first file's own
@@ -173,7 +188,7 @@ cargo run --release --features app --bin app
 cargo run --release -- output/stills a.jpg b.jpg c.jpg
 ```
 
-The editor also accepts image paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
+The editor also accepts image and video paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
 If a folder named `assets/` exists next to where you run it, the editor loads
 up to four images from it at start.
 
