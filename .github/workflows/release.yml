@@ -16,15 +16,15 @@ jobs:
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            ext: zip
+            ext: exe
           - name: macos-apple-silicon
             os: macos-latest
             target: aarch64-apple-darwin
-            ext: zip
+            ext: dmg
           - name: macos-intel
             os: macos-latest
             target: x86_64-apple-darwin
-            ext: zip
+            ext: dmg
           - name: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -55,10 +55,7 @@ jobs:
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/app.exe" "dist/GridBleed.exe"
-          Compress-Archive -Path dist/GridBleed.exe -DestinationPath "GridBleed-${{ matrix.name }}.zip"
+        run: Copy-Item "target/${{ matrix.target }}/release/app.exe" "GridBleed-${{ matrix.name }}.exe"
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -82,7 +79,11 @@ jobs:
           PLIST
           # Ad-hoc signature only. This is not notarised, see the README.
           codesign --force --deep --sign - "$APP"
-          ditto -c -k --keepParent "$APP" "GridBleed-${{ matrix.name }}.zip"
+          mkdir stage
+          cp -R "$APP" stage/
+          ln -s /Applications stage/Applications
+          hdiutil create -volname "Grid Bleed" -srcfolder stage -ov -format UDZO \
+            "GridBleed-${{ matrix.name }}.dmg"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'

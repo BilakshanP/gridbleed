@@ -15,12 +15,12 @@ Get the build for your system from the
 
 | System | File |
 |---|---|
-| Windows | `GridBleed-windows-x64.zip` |
-| macOS, Apple Silicon (M1 and later) | `GridBleed-macos-apple-silicon.zip` |
-| macOS, Intel | `GridBleed-macos-intel.zip` |
+| Windows | `GridBleed-windows-x64.exe` |
+| macOS, Apple Silicon (M1 and later) | `GridBleed-macos-apple-silicon.dmg` |
+| macOS, Intel | `GridBleed-macos-intel.dmg` |
 | Linux (x86-64) | `GridBleed-linux-x64.tar.gz` |
 
-Unzip it and start the app as described below.
+Then start the app as described below.
 
 ### These apps are not signed
 
@@ -30,7 +30,7 @@ and you can build it yourself (see below) if you prefer.
 
 **macOS** ("GridBleed can't be opened" or "is damaged")
 
-1. Unzip, and move `GridBleed.app` somewhere such as Applications.
+1. Open the `.dmg` and drag `GridBleed.app` onto the Applications shortcut.
 2. Right-click (or Control-click) `GridBleed.app`, choose **Open**, then
    **Open** again in the dialog. You only need to do this once.
 3. If macOS still refuses, remove the download quarantine flag in Terminal:
@@ -43,7 +43,7 @@ and you can build it yourself (see below) if you prefer.
 
 **Windows** ("Windows protected your PC")
 
-1. Unzip and double-click `GridBleed.exe`.
+1. Double-click the downloaded `.exe`.
 2. In the SmartScreen window click **More info**, then **Run anyway**.
 
 **Linux**
@@ -118,7 +118,7 @@ up to four images from it at start.
 
 ## Publishing a release
 
-Pushing a tag that starts with `v` builds all four downloads and attaches them
+Pushing a tag that starts with `v` builds all four downloads (`.exe`, two `.dmg` files and a `.tar.gz`) and attaches them
 to a GitHub Release:
 
 ```
