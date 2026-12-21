@@ -290,6 +290,13 @@ pub fn render(
     if out.width() != ow || out.height() != ch {
         *out = RgbImage::new(ow, ch);
     }
+    // Every frame must be exactly `s.size`; otherwise rows would be misread
+    // and the picture turns to noise. Show black rather than garbage.
+    let size_ok = |f: &RgbImage| f.width() == s.size[0] && f.height() == s.size[1];
+    if !size_ok(a) || !prev.map_or(true, size_ok) || !next.map_or(true, size_ok) {
+        out.as_mut().fill(0);
+        return;
+    }
     let m = s.zone_cols();
     let mpx = m * cell;
     let ocols = ow / cell;
@@ -565,4 +572,34 @@ pub fn export(
         }
     }
     Ok(wrote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, v: u8) -> RgbImage {
+        RgbImage::from_pixel(w, h, image::Rgb([v, v, v]))
+    }
+
+    #[test]
+    fn mismatched_frames_give_black_not_noise() {
+        let s = Settings { size: [1296, 720], ..Settings::default() };
+        let (a, b) = (solid(1920, 1080, 200), solid(1920, 1080, 100));
+        let mut out = RgbImage::new(1, 1);
+        render(&s, 0, &a, None, Some(&b), 0.0, &mut out);
+        assert!(out.as_raw().iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn matching_frames_render_content() {
+        let s = Settings { size: [1920, 1080], ..Settings::default() };
+        let (a, b) = (solid(1920, 1080, 200), solid(1920, 1080, 100));
+        let mut out = RgbImage::new(1, 1);
+        render(&s, 0, &a, None, Some(&b), 0.0, &mut out);
+        // Only own cells, neighbour cells and darkened grid lines can appear.
+        let ok = |v: u8| v == 200 || v == 100 || v == 90 || v == 45;
+        assert!(out.as_raw().iter().all(|&v| ok(v)));
+        assert_eq!((out.width(), out.height()), (s.out_width(), s.out_height()));
+    }
 }

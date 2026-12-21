@@ -392,8 +392,16 @@ impl App {
             ui.separator();
             ui.heading("Presets");
             ui.horizontal_wrapped(|ui| {
-                let keep = (self.s.seed, self.s.cell, self.s.grid_alpha);
-                let mut s = Settings { seed: keep.0, cell: keep.1, grid_alpha: keep.2, ..Settings::default() };
+                // A preset changes the look only. The media size and frame rate
+                // belong to the loaded files, so they must survive.
+                let mut s = Settings {
+                    size: self.s.size,
+                    fps: self.s.fps,
+                    seed: self.s.seed,
+                    cell: self.s.cell,
+                    grid_alpha: self.s.grid_alpha,
+                    ..Settings::default()
+                };
                 if ui.button("Block 50/50").clicked() {
                     self.s = s.clone();
                 }
