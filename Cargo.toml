@@ -1,0 +1,28 @@
+[package]
+name = "grid-transition"
+version = "0.1.0"
+edition = "2021"
+default-run = "grid-transition"
+description = "Grid-cell bleed effect between neighbouring images, with a live editor"
+license = "MIT"
+repository = "https://github.com/BilakshanP/gridbleed"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+eframe = { version = "0.38.1", optional = true }
+rfd = { version = "0.18.0", optional = true }
+
+[features]
+app = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "grid-transition"
+path = "src/main.rs"
+
+[[bin]]
+name = "app"
+path = "src/bin/app.rs"
+required-features = ["app"]
+
+[profile.release]
+opt-level = 3

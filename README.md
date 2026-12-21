@@ -1,0 +1,131 @@
+# Grid Bleed
+
+Cells from neighbouring images bleed into each other through a square grid, so
+a row of images reads like one strip that has been shuffled at the seams. Use
+the live editor to tune it, or the command line to render files.
+
+Each source cell is shown at most once. At every seam between image A and
+image B, each position holds one cell from A and one from B. One output shows
+one of them and the other output shows the other.
+
+## Download
+
+Get the build for your system from the
+[Releases](https://github.com/BilakshanP/gridbleed/releases) page:
+
+| System | File |
+|---|---|
+| Windows | `GridBleed-windows-x64.zip` |
+| macOS, Apple Silicon (M1 and later) | `GridBleed-macos-apple-silicon.zip` |
+| macOS, Intel | `GridBleed-macos-intel.zip` |
+| Linux (x86-64) | `GridBleed-linux-x64.tar.gz` |
+
+Unzip it and start the app as described below.
+
+### These apps are not signed
+
+The builds are not code-signed or notarised, because that needs paid developer
+accounts. Your system will warn you the first time. The source is in this repo,
+and you can build it yourself (see below) if you prefer.
+
+**macOS** ("GridBleed can't be opened" or "is damaged")
+
+1. Unzip, and move `GridBleed.app` somewhere such as Applications.
+2. Right-click (or Control-click) `GridBleed.app`, choose **Open**, then
+   **Open** again in the dialog. You only need to do this once.
+3. If macOS still refuses, remove the download quarantine flag in Terminal:
+   ```
+   xattr -cr /path/to/GridBleed.app
+   ```
+   Then open it normally. On macOS 15 and later you may instead need to go to
+   **System Settings, Privacy & Security** and click **Open Anyway** next to
+   the blocked-app message.
+
+**Windows** ("Windows protected your PC")
+
+1. Unzip and double-click `GridBleed.exe`.
+2. In the SmartScreen window click **More info**, then **Run anyway**.
+
+**Linux**
+
+```
+tar xzf GridBleed-linux-x64.tar.gz
+./gridbleed
+```
+If it does not start, make it executable with `chmod +x gridbleed`. It needs a
+desktop with OpenGL (X11 or Wayland).
+
+## Using the editor
+
+1. Click **Add images…** or **Open folder…**, or drag image files onto the
+   window. The images are shown in the order listed. Use the arrows to reorder.
+2. Drag the picture with the mouse to swipe through the carousel. Stop halfway
+   to see a seam between two images.
+3. Adjust the settings on the left. They update live.
+
+No sample images are included. Use your own photos (JPEG, PNG or WebP).
+Landscape photos work best, and every image is cropped to 1296 x 720.
+
+Main settings:
+
+- **from previous / from next:** which neighbours bleed in. Both on gives the
+  complementary swap described above.
+- **overlap:** how wide the seam block is.
+- **density:** the mix. At 0.5 each side keeps about half of its own cells.
+- **fade:** tapers the mix toward both ends of the seam block.
+- **shape:** block (uniform), band, wave, circle or crescent.
+- **cell size, grid lines, hold times, seed:** look and animation speed.
+- **Copy CLI flags:** copies the command-line flags for the current look.
+
+## Command line
+
+The command-line tool renders PNG stills or MP4 videos. It is not in the
+downloads, so build it from source (see below). It needs `ffmpeg` on your PATH
+for MP4 output and for video inputs.
+
+```
+# stills
+cargo run --release -- output/stills a.jpg b.jpg c.jpg
+
+# animated videos, 5 seconds each
+cargo run --release -- output/video --secs 5 a.jpg b.jpg c.jpg
+
+# see every option
+cargo run --release -- --help
+```
+
+## Build from source
+
+You need [Rust](https://rustup.rs). On Linux also install the development
+libraries for xkbcommon, Wayland, X11 and OpenGL
+(`libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev` on Debian or
+Ubuntu).
+
+```
+git clone https://github.com/BilakshanP/gridbleed
+cd gridbleed
+
+# the editor
+cargo run --release --features app --bin app
+
+# the command-line tool (the grid-transition binary)
+cargo run --release -- output/stills a.jpg b.jpg c.jpg
+```
+
+The editor also accepts image paths: `cargo run --release --features app --bin app -- a.jpg b.jpg`.
+If a folder named `assets/` exists next to where you run it, the editor loads
+up to four images from it at start.
+
+## Publishing a release
+
+Pushing a tag that starts with `v` builds all four downloads and attaches them
+to a GitHub Release:
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

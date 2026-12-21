@@ -1,0 +1,389 @@
+//! Core of the grid-bleed effect, shared by the CLI and the egui app.
+//!
+//! Model: slides lie on a strip, and every source cell is shown at most once.
+//! Between slide k and slide k+1 the head of k+1 (its first `m` cell columns)
+//! is available to the right zone of k, and the tail of k (its last `m` cell
+//! columns) is available to the left zone of k+1. Slide k+1 therefore starts
+//! `m` columns in, and slide k hides its last `m` columns, so nothing repeats.
+
+use image::{imageops::FilterType, RgbImage};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+/// Canvas every input is resized to (cropped to fill). Divisible by every
+/// value in `CELL_CHOICES`.
+pub const W: u32 = 1296;
+pub const H: u32 = 720;
+pub const FPS: u32 = 30;
+pub const CELL_CHOICES: [u32; 7] = [8, 12, 16, 24, 36, 48, 72];
+pub const VIDEO_EXTS: [&str; 5] = ["mp4", "mov", "webm", "mkv", "m4v"];
+pub const IMAGE_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    /// Uniform block: every zone cell has the same mix probability.
+    Block,
+    /// Straight band whose edge is perpendicular to the angle.
+    Band,
+    Circle,
+    Crescent,
+    /// Band with a wavy edge.
+    Wave,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 5] = [Shape::Block, Shape::Band, Shape::Circle, Shape::Crescent, Shape::Wave];
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Block => "block",
+            Shape::Band => "band",
+            Shape::Circle => "circle",
+            Shape::Crescent => "crescent",
+            Shape::Wave => "wave",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Shape> {
+        Shape::ALL.into_iter().find(|x| x.name() == s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub cell: u32,
+    /// Fraction of the slide width shared with each neighbour.
+    pub overlap: f32,
+    pub bleed_next: bool,
+    pub bleed_prev: bool,
+    pub shape: Shape,
+    /// Direction of increasing bleed: 0 = toward the outer edge, 90 = toward the top.
+    pub angle_deg: f32,
+    /// Band and wave: fraction of the zone covered (0..1).
+    pub reach: f32,
+    /// Edge softness (0 = hard edge, 1 = very gradual).
+    pub softness: f32,
+    /// Overall probability multiplier (0..1).
+    pub density: f32,
+    /// Tapers the mix toward both ends of the seam block (0 = uniform, 1 = fades to zero).
+    pub fade: f32,
+    /// Circle and crescent: centre in zone coordinates (0..1 each, y up) and
+    /// radius as a fraction of the slide height.
+    pub center: [f32; 2],
+    pub radius: f32,
+    /// Crescent: offset of the cut-out circle (in units of radius) and its radius ratio.
+    pub cut_offset: [f32; 2],
+    pub cut_radius: f32,
+    pub wave_freq: f32,
+    pub wave_amp: f32,
+    /// Each cell keeps its state for a random time in this range (seconds).
+    pub min_hold: f32,
+    pub max_hold: f32,
+    pub seed: u32,
+    pub grid_alpha: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            cell: 24,
+            overlap: 0.2,
+            bleed_next: true,
+            bleed_prev: true,
+            shape: Shape::Block,
+            angle_deg: 45.0,
+            reach: 0.5,
+            softness: 0.5,
+            density: 0.5,
+            fade: 0.0,
+            center: [1.0, 0.5],
+            radius: 0.5,
+            cut_offset: [-0.35, 0.0],
+            cut_radius: 0.85,
+            wave_freq: 3.0,
+            wave_amp: 0.15,
+            min_hold: 0.12,
+            max_hold: 0.6,
+            seed: 1,
+            grid_alpha: 0.55,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sides(&self) -> u32 {
+        self.bleed_next as u32 + self.bleed_prev as u32
+    }
+
+    pub fn max_overlap(&self) -> f32 {
+        0.45
+    }
+
+    pub fn cols(&self) -> u32 {
+        W / self.cell
+    }
+
+    pub fn rows(&self) -> u32 {
+        H / self.cell
+    }
+
+    /// Width of one merge zone, in cell columns.
+    pub fn zone_cols(&self) -> u32 {
+        let o = self.overlap.min(self.max_overlap());
+        ((o * self.cols() as f32).round() as u32).max(1)
+    }
+
+    /// Output width in pixels. Equal for every slide.
+    pub fn out_width(&self) -> u32 {
+        // With both sides on, the seam swaps cells in place, so nothing is cropped.
+        if self.sides() == 2 { W } else { W - self.zone_cols() * self.cell * self.sides() }
+    }
+
+    /// CLI flags that reproduce these settings.
+    pub fn to_cli_flags(&self) -> String {
+        let sides = match (self.bleed_next, self.bleed_prev) {
+            (true, true) => "both",
+            (false, true) => "prev",
+            (true, false) => "next",
+            (false, false) => "none",
+        };
+        format!(
+            "--cell {} --overlap {:.3} --sides {} --shape {} --angle {:.0} --reach {:.2} --soft {:.2} \
+             --density {:.2} --fade {:.2} --center {:.2},{:.2} --radius {:.2} --cut-offset {:.2},{:.2} \
+             --cut-radius {:.2} --wave {:.1},{:.2} --hold {:.2},{:.2} --seed {} --grid {:.2}",
+            self.cell, self.overlap, sides, self.shape.name(), self.angle_deg, self.reach,
+            self.softness, self.density, self.fade, self.center[0], self.center[1], self.radius,
+            self.cut_offset[0], self.cut_offset[1], self.cut_radius, self.wave_freq,
+            self.wave_amp, self.min_hold, self.max_hold, self.seed, self.grid_alpha
+        )
+    }
+}
+
+/// Deterministic hash of (x, y, salt) to [0, 1).
+fn hash(x: u32, y: u32, salt: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1)
+        ^ y.wrapping_mul(0x85EB_CA6B)
+        ^ salt.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Maps a signed inside-distance to 0..1 with a ramp of width ~`soft`.
+fn edge(inside: f32, soft: f32) -> f32 {
+    smooth(0.5 + inside / (2.0 * soft.max(0.01)))
+}
+
+/// Probability that a zone cell shows the neighbour's cell.
+/// `zc` is the cell column inside the zone (0..m), `cy` the row.
+/// `mirror` flips the zone horizontally (used for the left zone).
+fn bleed_field(s: &Settings, zc: u32, cy: u32, mirror: bool) -> f32 {
+    let m = s.zone_cols() as f32;
+    let rows = s.rows() as f32;
+    let mut u = (zc as f32 + 0.5) / m;
+    if mirror {
+        u = 1.0 - u;
+    }
+    let v = 1.0 - (cy as f32 + 0.5) / rows; // 1 at the top
+    let th = s.angle_deg.to_radians();
+    let g = 0.5 + (u - 0.5) * th.cos() + (v - 0.5) * th.sin();
+    let soft = s.softness * 0.5;
+
+    let band = |g: f32| edge(g - (1.0 - s.reach), soft);
+    // Positions in cell units so circles stay round.
+    let (px, py) = (u * m, v * rows);
+    let r = (s.radius * rows).max(0.5);
+    let (cx, cy_) = (s.center[0] * m, s.center[1] * rows);
+    let circle = |cx: f32, cy: f32, r: f32| {
+        let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        edge((r - d) / r, soft)
+    };
+
+    let mask = match s.shape {
+        Shape::Block => 1.0,
+        Shape::Band => band(g),
+        Shape::Wave => {
+            let perp = -(u - 0.5) * th.sin() + (v - 0.5) * th.cos();
+            band(g + s.wave_amp * (s.wave_freq * std::f32::consts::TAU * perp).sin())
+        }
+        Shape::Circle => circle(cx, cy_, r),
+        Shape::Crescent => {
+            let outer = circle(cx, cy_, r);
+            let inner = circle(
+                cx + s.cut_offset[0] * r,
+                cy_ + s.cut_offset[1] * r,
+                s.cut_radius * r,
+            );
+            outer * (1.0 - inner)
+        }
+    };
+    // Symmetric taper across the block so both outputs of a seam stay complementary.
+    let t = (2.0 * ((zc as f32 + 0.5) / m) - 1.0).abs();
+    let taper = 1.0 - s.fade * smooth(t);
+    (mask * taper * s.density).clamp(0.0, 1.0)
+}
+
+/// Cells hold their state for a random time, then re-roll with a hard cut.
+fn cell_pops(s: &Settings, cx: u32, cy: u32, seam: u32, t: f32, p: f32) -> bool {
+    if p <= 0.0 {
+        return false;
+    }
+    if p >= 1.0 {
+        return true;
+    }
+    let salt = s.seed.wrapping_mul(0x0100_0193).wrapping_add(seam.wrapping_mul(977));
+    let lo = s.min_hold.max(0.02);
+    let hi = s.max_hold.max(lo);
+    let period = lo + (hi - lo) * hash(cx, cy, salt ^ 10);
+    let phase = hash(cx, cy, salt ^ 11) * period;
+    let epoch = ((t + phase) / period).floor() as i32 as u32;
+    hash(cx, cy, salt ^ epoch.wrapping_mul(7).wrapping_add(13)) < p
+}
+
+/// Render output `k`. `a` is slide k; `prev` and `next` are its neighbours
+/// (None at the ends). `out` is resized if it has the wrong shape.
+pub fn render(
+    s: &Settings,
+    k: usize,
+    a: &RgbImage,
+    prev: Option<&RgbImage>,
+    next: Option<&RgbImage>,
+    t: f32,
+    out: &mut RgbImage,
+) {
+    let cell = s.cell;
+    let ow = s.out_width();
+    if out.width() != ow || out.height() != H {
+        *out = RgbImage::new(ow, H);
+    }
+    let m = s.zone_cols();
+    let mpx = m * cell;
+    let ocols = ow / cell;
+    let rows = s.rows();
+    let both = s.bleed_next && s.bleed_prev;
+    // One-way bleed (next only): slides after the first lose the head that the
+    // previous slide consumed. With both sides nothing is cropped.
+    let lc = if k > 0 && s.bleed_next && !both { mpx } else { 0 };
+
+    let stride_src = (W * 3) as usize;
+    let stride_out = (ow * 3) as usize;
+    let row_bytes = (cell * 3) as usize;
+    let dst = out.as_mut();
+
+    for cy in 0..rows {
+        for cx in 0..ocols {
+            let mut buf: &[u8] = a.as_raw();
+            let mut sx = lc + cx * cell;
+            // Seam with the next slide: this slide's right zone. The seam index
+            // is k, and the same (zc, cy, seam) call in the next slide's left
+            // zone yields the same flag, so the two outputs swap complementary cells.
+            if let (true, Some(n)) = (s.bleed_next, next) {
+                if cx + m >= ocols {
+                    let zc = cx + m - ocols;
+                    let p = bleed_field(s, zc, cy, false);
+                    if cell_pops(s, zc, cy, k as u32, t, p) {
+                        buf = n.as_raw();
+                        sx = zc * cell; // head of the next slide, in order
+                    }
+                }
+            }
+            // Seam with the previous slide: this slide's left zone (seam k-1).
+            if let (true, Some(pv)) = (s.bleed_prev, prev) {
+                if cx < m {
+                    let p = bleed_field(s, cx, cy, !both);
+                    if cell_pops(s, cx, cy, (k as u32).wrapping_sub(1), t, p) {
+                        buf = pv.as_raw();
+                        sx = W - mpx + cx * cell; // tail of the previous slide
+                    }
+                }
+            }
+            for r in 0..cell {
+                let y = (cy * cell + r) as usize;
+                let so = y * stride_src + (sx * 3) as usize;
+                let d = y * stride_out + (cx * cell * 3) as usize;
+                dst[d..d + row_bytes].copy_from_slice(&buf[so..so + row_bytes]);
+            }
+        }
+    }
+
+    // Grid lines.
+    let f = 1.0 - s.grid_alpha;
+    for y in 0..H as usize {
+        let row = &mut dst[y * stride_out..(y + 1) * stride_out];
+        if y as u32 % cell == 0 {
+            row.iter_mut().for_each(|v| *v = (*v as f32 * f) as u8);
+        } else {
+            for x in (0..ow as usize).step_by(cell as usize) {
+                row[x * 3..x * 3 + 3].iter_mut().for_each(|v| *v = (*v as f32 * f) as u8);
+            }
+        }
+    }
+}
+
+pub fn is_video_path(path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    VIDEO_EXTS.contains(&ext.as_str())
+}
+
+pub fn load_image(path: &str) -> Result<RgbImage, String> {
+    image::open(path)
+        .map_err(|e| format!("cannot open {path}: {e}"))
+        .map(|i| i.resize_to_fill(W, H, FilterType::Lanczos3).to_rgb8())
+}
+
+/// A still image, or a looping video decoded through ffmpeg.
+pub enum Source {
+    Still(RgbImage),
+    Video { child: Child, out: ChildStdout, frame: RgbImage },
+}
+
+impl Source {
+    pub fn open(path: &str) -> Result<Source, String> {
+        if is_video_path(path) {
+            let vf = format!(
+                "scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS}"
+            );
+            let mut child = Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-stream_loop", "-1", "-i", path])
+                .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+            let out = child.stdout.take().unwrap();
+            Ok(Source::Video { child, out, frame: RgbImage::new(W, H) })
+        } else {
+            load_image(path).map(Source::Still)
+        }
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self, Source::Video { .. })
+    }
+
+    /// Advance one frame and return it.
+    pub fn next_frame(&mut self) -> &RgbImage {
+        match self {
+            Source::Still(img) => img,
+            Source::Video { out, frame, .. } => {
+                out.read_exact(&mut **frame).expect("video decode ended unexpectedly");
+                frame
+            }
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Source::Video { child, .. } = self {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
